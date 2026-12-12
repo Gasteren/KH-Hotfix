@@ -107,6 +107,7 @@ namespace KHHotfix
             Step("save preflight", delegate { saves.Preflight(notices); });
             Step("save integrity check", delegate { saves.HealBeforeLaunch(notices); });
             Step("audio output check", delegate { AudioDevices.Check(notices); });
+            Step("game files check", delegate { GameFiles.Check(gameDir, notices); });
             Step("pre-launch backup", delegate { saves.SnapshotAll("pre-launch"); });
             Ui.Notice("KINGDOM HEARTS check (before launch):", notices, MessageBoxIcon.Warning);
             Step("refresh-rate switch", delegate { display.Apply(); });

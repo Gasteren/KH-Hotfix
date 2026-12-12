@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $work = Join-Path $env:TEMP ('KHHotfix-it-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $hot = Join-Path $work 'hotfix'
-$game = Join-Path $work 'game'
+$game = Join-Path $work 'steamapps\common\KINGDOM HEARTS -HD 1.5+2.5 ReMIX-'   # laid out like a Steam library (manifest below)
 $saves = Join-Path $work 'saves'
 New-Item -ItemType Directory -Force -Path $hot, $game, $saves | Out-Null
 
@@ -17,6 +17,22 @@ if ($LASTEXITCODE -ne 0) { throw 'FakeKH build failed' }
 Copy-Item "$work\FakeKH.exe" (Join-Path $game 'KINGDOM HEARTS HD 1.5+2.5 ReMIX.exe')
 Copy-Item "$work\FakeKH.exe" (Join-Path $game 'KINGDOM HEARTS FINAL MIX.exe')
 Copy-Item "$work\FakeKH.exe" (Join-Path $game 'WaitTitleProject.exe')
+# Steam's manifest for the fake install: the build whose programs the hotfix knows (the fake programs are newer).
+@"
+"AppState"
+{
+    "appid"        "2552430"
+    "installdir"        "KINGDOM HEARTS -HD 1.5+2.5 ReMIX-"
+    "buildid"        "15194255"
+    "InstalledDepots"
+    {
+        "2552433"
+        {
+            "manifest"        "2946731077053901934"
+        }
+    }
+}
+"@ | Set-Content -Path (Join-Path $work 'steamapps\appmanifest_2552430.acf') -Encoding ASCII
 . (Join-Path $root 'KHHotfix.Common.ps1')
 Invoke-HotfixBuild $root $hot   # fresh build from src\ (never uses or locks the binaries of a running hotfix)
 $env:KHHOTFIX_INSTANCE = '.test'  # separate session lock, so the tests also run while a real game session is active
@@ -69,6 +85,15 @@ function Read-Post($file) {
     }
 }
 function Get-NewPost([int]$before) { $p = Get-Posts; if ($p.Count -eq $before + 1) { Read-Post $p[-1] } }
+# Sets the link time (PE TimeDateStamp) of a program and returns the previous one.
+function Set-PeStamp([string]$exe, [uint32]$stamp) {
+    $b = [IO.File]::ReadAllBytes($exe)
+    $at = [BitConverter]::ToInt32($b, 0x3C) + 8
+    $old = [BitConverter]::ToUInt32($b, $at)
+    [BitConverter]::GetBytes($stamp).CopyTo($b, $at)
+    [IO.File]::WriteAllBytes($exe, $b)
+    $old
+}
 
 try {
     Write-Host 'Scenario: normal session'
@@ -81,6 +106,7 @@ try {
     Expect ((Get-Reports).Count -eq 0) 'no crash report for a clean session'
     Expect ($r.Log -match 'refresh switching disabled') 'display untouched when TargetRefreshHz=0'
     Expect ($r.Log -match 'Audio outputs enabled: \d+') 'audio outputs checked before launch'
+    Expect ($r.Log -match 'Game files: Steam build 15194255, \d+ program\(s\) checked, none older than Steam''s' -and $r.Log -notmatch 'older version of the game') 'game programs compared with the Steam build: none older, no warning'
     Expect ($r.Log -match 'loading guard not available: .*different game version') 'loading guard backs off on an unknown KH1 build (writes nothing)'
     Expect ($r.Log -match 'Discord: bug reports relay 127\.0\.0\.1:\d+/bug, crash and session reports relay 127\.0\.0\.1:\d+/log') 'reports go to the maintainer through the report relay'
     Expect ($r.Log -match 'Bug report hotkey active: Ctrl\+Alt\+Shift\+F10') 'bug report hotkey registered'
@@ -144,6 +170,22 @@ try {
     Expect ($post -and $post.Json.thread_name -match '^\[KH1\] The game deleted Steam\\<steamid>\\KHFM_WW\.png' -and $post.Json.embeds[0].title -eq 'Session report' -and $post.Raw -notmatch '76561190000000000') 'session with a deleted save reported, Steam id removed'
     Expect ($r.Log -match 'NOTICE: KINGDOM HEARTS session summary: .*The game deleted Steam') 'a deleted save is shown to the player'
 
+    Write-Host 'Scenario: game program older than the Steam build, then a crash'
+    $kh1 = Join-Path $game 'KINGDOM HEARTS FINAL MIX.exe'
+    $kh1Stamp = Set-PeStamp $kh1 0x66680B1E   # KH1 of the Steam release in a folder of build 15194255
+    try {
+        $posts = (Get-Posts).Count
+        $r = Invoke-Session 'crash'
+        Expect ($r.Log -match 'Game files: Steam build 15194255, OUTDATED: KINGDOM HEARTS FINAL MIX\.exe 66680B1E is older than 669E37CE of Steam build 15194255') 'older KH1 program found before launch'
+        Expect ($r.Log -match 'NOTICE: KINGDOM HEARTS check \(before launch\):.*Your game is Steam build 15194255, but KINGDOM HEARTS FINAL MIX\.exe in its folder is from an older version.*Verify integrity of game files') 'player told to verify the game files in Steam'
+        $post = Get-NewPost $posts
+        $flag = @(if ($post) { $post.Json.embeds[0].fields | Where-Object { $_.name -eq 'Outdated game files' } })
+        Expect ($flag.Count -eq 1 -and $flag[0].value -eq 'KINGDOM HEARTS FINAL MIX.exe 66680B1E is older than 669E37CE of Steam build 15194255. Fix: verify the game files in Steam.') 'crash report flags the older program'
+        $out = & (Join-Path $hot 'KHHotfixCli.exe') --game-files $game | Out-String
+        Expect ($LASTEXITCODE -eq 6 -and $out -match 'KINGDOM HEARTS FINAL MIX\.exe\s+66680B1E\s+OLDER than 669E37CE of Steam build 15194255') '--game-files lists it (exit code 6)'
+    }
+    finally { $null = Set-PeStamp $kh1 $kh1Stamp }
+
     Write-Host 'CLI'
     $out = & (Join-Path $hot 'KHHotfixCli.exe') --check | Out-String
     Expect ($LASTEXITCODE -eq 0 -and $out -match 'KHFM_WW\.png' -and $out -match 'Ok') '--check lists the save as Ok'
@@ -192,6 +234,8 @@ try {
         foreach ($g in 'KINGDOM HEARTS FINAL MIX', 'KINGDOM HEARTS II FINAL MIX', 'KINGDOM HEARTS Birth by Sleep FINAL MIX', 'KINGDOM HEARTS Re_Chain of Memories', 'KINGDOM HEARTS Theater') {
             Expect ($out -match ([regex]::Escape("$g.exe") + '\s+Quit Game crash/freeze\s+ready \(RVA 0x[0-9A-F]+, exit code hand-over at RVA 0x[0-9A-F]+')) "quit fix with the exit code hand-over matches the installed $g"
         }
+        $out = & (Join-Path $hot 'KHHotfixCli.exe') --game-files $kh.Path | Out-String
+        Expect ($LASTEXITCODE -eq 0 -and $out -match "Game files: Steam build $($kh.BuildId), 7 program\(s\) checked, none older than Steam's") 'the installed programs are not older than their Steam build'
     }
     else { Write-Host '  SKIP  game not installed - real-executable checks skipped' }
 }

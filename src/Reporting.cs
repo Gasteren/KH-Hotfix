@@ -198,6 +198,7 @@ namespace KHHotfix
     internal sealed class SystemInfo
     {
         public string Windows = "?", Cpu = "?", Ram = "?", Gpu = "?", Display = "?", Audio = "?", GameBuild = "?", Hotfix = "?";
+        public string OutdatedFiles = "";   // the game's programs that are older than Steam's (GameFiles); "" when none are or they could not be judged
 
         static string Safe(Func<string> f)
         {
@@ -252,7 +253,7 @@ namespace KHHotfix
                 List<AudioDevices.Endpoint> active = all.Where(e => e.State == AudioDevices.Active).ToList();
                 return active.Count + " enabled: " + string.Join(", ", active.Select(e => e.Name + (e.IsDefault ? " (default)" : "")));
             });
-            s.GameBuild = Safe(delegate { return GameBuildOf(gameDir); });
+            s.ReadGame(gameDir);
             s.Hotfix = Program.Version + string.Format(CultureInfo.InvariantCulture, " (FixQuitCrash={0}, LoadingRescueSeconds={1}{2})",
                 Settings.FixQuitCrash ? 1 : 0, Settings.LoadingRescueSeconds, File.Exists(Settings.LocalFilePath) ? ", with KHHotfix.local.ini" : "");
             return s;
@@ -296,33 +297,22 @@ namespace KHHotfix
             return name;
         }
 
-        static string GameBuildOf(string gameDir)
+        // Steam build, KH1's link time (its "build") and the programs that are older than the ones of the Steam build.
+        internal void ReadGame(string gameDir)
         {
-            if (string.IsNullOrEmpty(gameDir) || !Directory.Exists(gameDir)) return null;
+            GameFiles.Result r;
+            try
+            {
+                if (string.IsNullOrEmpty(gameDir) || !Directory.Exists(gameDir)) return;
+                r = GameFiles.Inspect(gameDir);
+            }
+            catch { return; }
             var parts = new List<string>();
-            try
-            {
-                string acf = Path.GetFullPath(Path.Combine(gameDir, @"..\..\appmanifest_2552430.acf"));
-                if (File.Exists(acf))
-                {
-                    Match m = Regex.Match(File.ReadAllText(acf), "\"buildid\"\\s+\"(\\d+)\"");
-                    if (m.Success) parts.Add("Steam build " + m.Groups[1].Value);
-                }
-            }
-            catch { }
-            try
-            {
-                string kh1 = Path.Combine(gameDir, LoadingGuard.GameName + ".exe");
-                if (File.Exists(kh1))
-                {
-                    byte[] head = new byte[0x1000];
-                    using (var fs = new FileStream(kh1, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) fs.Read(head, 0, head.Length);
-                    GameFixes.PeInfo pe = GameFixes.ReadPe(head.Concat(new byte[0x400]).ToArray());
-                    if (pe != null) parts.Add("KH1 exe " + pe.TimeDateStamp.ToString("X8"));
-                }
-            }
-            catch { }
-            return parts.Count == 0 ? null : string.Join(", ", parts);
+            if (r.BuildId != null) parts.Add("Steam build " + r.BuildId);
+            uint kh1;
+            if (r.Stamps.TryGetValue(LoadingGuard.GameName + ".exe", out kh1)) parts.Add("KH1 exe " + kh1.ToString("X8"));
+            if (parts.Count > 0) GameBuild = string.Join(", ", parts);
+            OutdatedFiles = r.Old.Count > 0 ? r.ReportText() : "";
         }
 
         public string ToText()
@@ -335,6 +325,7 @@ namespace KHHotfix
             sb.AppendLine("Display    : " + Display);
             sb.AppendLine("Audio      : " + Audio);
             sb.AppendLine("Game build : " + GameBuild);
+            if (OutdatedFiles.Length > 0) sb.AppendLine("Game files : OUTDATED: " + OutdatedFiles);
             sb.AppendLine("Hotfix     : " + Hotfix);
             sb.AppendLine("PC         : " + Reporting.MachineTag());
             return Reporting.Sanitize(sb.ToString());
@@ -342,6 +333,7 @@ namespace KHHotfix
 
         public void AddTo(DiscordEmbed e)
         {
+            if (OutdatedFiles.Length > 0) e.Add("Outdated game files", Reporting.Sanitize(OutdatedFiles), false);
             e.Add("Windows", Reporting.Sanitize(Windows), true);
             e.Add("GPU", Reporting.Sanitize(Gpu), true);
             e.Add("CPU / RAM", Reporting.Sanitize(Cpu + " / " + Ram), true);

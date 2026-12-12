@@ -35,6 +35,7 @@ namespace KHHotfix
                 case "--nv-apply": return Nv(delegate { return NvDrs.Apply(ArgUInt(a, "--fps", 0), a.Contains("--vsync"), !a.Contains("--no-gsync-off"), Console.Out); });
                 case "--nv-revert": return Nv(delegate { return NvDrs.Revert(Console.Out); });
                 case "--fixes-scan": return FixesScan(a.Length > 1 ? a[1] : null);
+                case "--game-files": return GameFilesCommand(a.Length > 1 ? a[1] : null);
                 case "--fixes-apply": return FixesApply(a);
                 case "--loading-status": return LoadingCommand(a, false);
                 case "--loading-rescue": return LoadingCommand(a, true);
@@ -52,7 +53,7 @@ namespace KHHotfix
                 default:
                     Console.Error.WriteLine("Unknown command " + a[0] + ". Commands: --check --backup --restore-backup <gz> <target> [--force] --display-info "
                         + "--restore-display --nv-status --nv-apply [--fps N] [--vsync] [--no-gsync-off] --nv-revert --fixes-scan <game folder> "
-                        + "--fixes-apply <pid> --loading-status <pid> --loading-rescue <pid> --audio-devices --report-bug [--send ...] "
+                        + "--game-files <game folder> --fixes-apply <pid> --loading-status <pid> --loading-rescue <pid> --audio-devices --report-bug [--send ...] "
                         + "--discord-test [--send] --selftest --paths --version");
                     return 2;
             }
@@ -81,6 +82,22 @@ namespace KHHotfix
             }
             Console.WriteLine(usable + " fix(es) ready, " + broken + " not matching this game version");
             return broken == 0 && usable > 0 ? 0 : 7;
+        }
+
+        // Lists the game's programs and the ones older than Steam's. Exit codes: 0 none older (or not comparable), 6 outdated.
+        static int GameFilesCommand(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) { Console.Error.WriteLine("usage: --game-files <game folder>"); return 2; }
+            GameFiles.Result r = GameFiles.Inspect(dir);
+            foreach (string name in GameFiles.Programs)
+            {
+                uint stamp;
+                GameFiles.OldExe old = r.Old.FirstOrDefault(o => o.Name == name);
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-45} {1}", name, !r.Stamps.TryGetValue(name, out stamp) ? "not found"
+                    : stamp.ToString("X8") + (old != null ? "  OLDER than " + old.Expected.ToString("X8") + " of Steam build " + old.Build.ToString(CultureInfo.InvariantCulture) : "")));
+            }
+            Console.WriteLine("Game files: " + r.Describe());
+            return r.Old.Count > 0 ? 6 : 0;
         }
 
         static int FixesApply(string[] a)
@@ -829,6 +846,108 @@ namespace KHHotfix
             }
         }
 
+        // A program header (enough for GameFiles.Stamp) with the given link time.
+        static byte[] MakeExe(uint stamp)
+        {
+            var b = new byte[0x200];
+            b[0] = (byte)'M';
+            b[1] = (byte)'Z';
+            BitConverter.GetBytes(0x80).CopyTo(b, 0x3C);
+            BitConverter.GetBytes(0x4550u).CopyTo(b, 0x80);
+            BitConverter.GetBytes((ushort)0x8664).CopyTo(b, 0x84);
+            BitConverter.GetBytes(stamp).CopyTo(b, 0x88);
+            return b;
+        }
+
+        static void GameFilesTests()
+        {
+            Console.WriteLine("Game files older than the Steam build (temporary Steam library)");
+            string tmp = Path.Combine(Path.GetTempPath(), "KHHotfix-gamefiles-" + Guid.NewGuid().ToString("N"));
+            string steamapps = Path.Combine(tmp, "steamapps");
+            string game = Path.Combine(steamapps, @"common\KINGDOM HEARTS -HD 1.5+2.5 ReMIX-");
+            string acfPath = Path.Combine(steamapps, GameFiles.Manifest);
+            GameFiles.Build steam = GameFiles.Builds[GameFiles.Builds.Length - 1];
+            string steamBuild = steam.Id.ToString(CultureInfo.InvariantCulture);
+            string[] pcDepots = { "2552433", "2552435" };
+            Action<string, string[], string> manifest = delegate(string buildId, string[] depots, string language)
+            {
+                var sb = new StringBuilder("\"AppState\"\n{\n\t\"appid\"\t\t\"2552430\"\n\t\"installdir\"\t\t\"KINGDOM HEARTS -HD 1.5+2.5 ReMIX-\"\n\t\"buildid\"\t\t\"" + buildId + "\"\n\t\"InstalledDepots\"\n\t{\n");
+                foreach (string depot in depots) sb.Append("\t\t\"" + depot + "\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"2946731077053901934\"\n\t\t\t\"size\"\t\t\"40940685792\"\n\t\t}\n");
+                sb.Append("\t}\n\t\"UserConfig\"\n\t{\n\t\t\"language\"\t\t\"" + language + "\"\n\t}\n\t\"MountedConfig\"\n\t{\n\t\t\"language\"\t\t\"" + language + "\"\n\t}\n}\n");
+                File.WriteAllText(acfPath, sb.ToString());
+            };
+            Action<int, uint> program = delegate(int index, uint stamp) { File.WriteAllBytes(Path.Combine(game, GameFiles.Programs[index]), MakeExe(stamp)); };
+            try
+            {
+                Directory.CreateDirectory(game);
+                for (int i = 0; i < GameFiles.Programs.Length; i++) program(i, steam.Stamps[i]);
+                manifest(steamBuild, pcDepots, "english");
+                var n = new Notices();
+                GameFiles.Check(game, n);
+                GameFiles.Result r = GameFiles.Inspect(game);
+                Expect(r.Skipped == null && r.BuildId == steamBuild && r.Checked == GameFiles.Programs.Length && r.Old.Count == 0 && n.Count == 0,
+                    "the programs of the Steam build: nothing to tell");
+
+                program(0, 0x66680B1E);   // KH1 of the Steam release (June 2024) in a folder of the later build
+                n = new Notices();
+                GameFiles.Check(game, n);
+                r = GameFiles.Inspect(game);
+                Expect(r.Old.Count == 1 && r.Old[0].Name == "KINGDOM HEARTS FINAL MIX.exe" && r.Old[0].Stamp == 0x66680B1E && r.Old[0].Expected == steam.Stamps[0]
+                    && n.Shown.Count == 1 && n[0].StartsWith("Your game is Steam build " + steamBuild + ", but KINGDOM HEARTS FINAL MIX.exe in its folder is from an older version", StringComparison.Ordinal)
+                    && n[0].Contains("Properties > Installed Files > Verify integrity of game files"),
+                    "a program older than the Steam build's is found and the player is told to verify the game files");
+                var info = new SystemInfo();
+                info.ReadGame(game);
+                var embed = new DiscordEmbed();
+                info.AddTo(embed);
+                string flagged = "KINGDOM HEARTS FINAL MIX.exe 66680B1E is older than " + steam.Stamps[0].ToString("X8") + " of Steam build " + steamBuild;
+                Expect(info.GameBuild == "Steam build " + steamBuild + ", KH1 exe 66680B1E" && info.ToText().Contains("Game files : OUTDATED: " + flagged)
+                    && embed.ToJson(new string[0]).Contains("{\"name\":\"Outdated game files\",\"value\":\"" + flagged), "reports flag it (system.txt and the Discord embed)");
+
+                program(2, 0x66680C00);
+                n = new Notices();
+                GameFiles.Check(game, n);
+                Expect(n.Count == 1 && n[0].Contains("but KINGDOM HEARTS FINAL MIX.exe and KINGDOM HEARTS II FINAL MIX.exe in its folder are from an older version")
+                    && n[0].Contains("Let Steam repair them"), "several older programs: one message that names them all");
+
+                program(2, 0x6A000000);   // as if a later update rebuilt KH2
+                manifest((steam.Id + 1000000).ToString(CultureInfo.InvariantCulture), pcDepots, "english");
+                r = GameFiles.Inspect(game);
+                Expect(r.Skipped == null && r.Old.Count == 1 && r.Old[0].Name == GameFiles.Programs[0],
+                    "a later Steam build: programs older than the last known build's are still found, newer ones are not");
+
+                var judged = new List<string>();
+                Action<string> notJudged = delegate(string what)
+                {
+                    GameFiles.Result s = GameFiles.Inspect(game);
+                    if (s.Skipped == null || s.Old.Count > 0) judged.Add(what);
+                };
+                manifest("14000000", pcDepots, "english");
+                notJudged("older Steam build");
+                manifest(steamBuild, pcDepots, "japanese");
+                notJudged("Japanese language");
+                manifest(steamBuild, new[] { "2552432", "2552433", "2552434", "2552435" }, "english");
+                notJudged("Japanese depots");
+                manifest(steamBuild, new[] { "2552433", "2552437" }, "english");
+                notJudged("Steam Deck depot");
+                manifest(steamBuild, new[] { "2552435" }, "english");
+                notJudged("programs from another depot");
+                manifest(steamBuild, pcDepots, "english");
+                File.WriteAllText(acfPath, File.ReadAllText(acfPath).Replace("\"KINGDOM HEARTS -HD", "\"Copy of KINGDOM HEARTS -HD"));
+                notJudged("manifest of another folder");
+                File.Delete(acfPath);
+                notJudged("no manifest");
+                Expect(judged.Count == 0, "not judged: older Steam builds, Japanese and Steam Deck installs, other depots and folders, no manifest"
+                    + (judged.Count > 0 ? " (judged anyway: " + string.Join(", ", judged) + ")" : ""));
+
+                manifest(steamBuild, pcDepots, "english");
+                program(0, 0x12345678);
+                r = GameFiles.Inspect(game);
+                Expect(r.Skipped == null && r.Old.Count == 0, "a link time from before the Steam release (or a hash) is not taken for an older version");
+            }
+            finally { try { Directory.Delete(tmp, true); } catch { } }
+        }
+
         public static int Run()
         {
             failures = 0;
@@ -1152,6 +1271,7 @@ namespace KHHotfix
                 Settings.AutoReports = autoReportsBackup;
             }
 
+            GameFilesTests();
             DiscordTests();
 
             Console.WriteLine(failures == 0 ? "ALL TESTS PASSED" : failures + " TEST(S) FAILED");

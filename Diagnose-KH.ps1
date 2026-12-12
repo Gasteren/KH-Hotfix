@@ -24,6 +24,9 @@ if (-not $kh) { Add 'NOT FOUND in any Steam library'; $advice.Add('Install the g
 else {
     Add "Path: $($kh.Path)"
     Add "Steam build: $($kh.BuildId)"
+    $gf = Invoke-Cli @('--game-files', $kh.Path)
+    Add $gf.Output
+    if ($gf.Code -eq 6) { $advice.Add('Game programs are from an older version of the game than your Steam version, which can crash it. Let Steam repair them: in your Steam Library, right-click KINGDOM HEARTS -HD 1.5+2.5 ReMIX-, then Properties > Installed Files > Verify integrity of game files.') }
     foreach ($f in Get-ChildItem -LiteralPath $kh.Path -File) {
         if ($f.Extension -notin '.exe', '.dll', '.asi', '.ini', '.lua', '.dmp') { continue }
         $sig = (Get-AuthenticodeSignature -LiteralPath $f.FullName).Status

@@ -19,6 +19,8 @@ Game files are not changed, and the uninstaller reverts everything.
 - Tells you when saving is blocked ("Failed to save game data") and why.
 - Tells you when the game lost its sound because your headphones or speakers disconnected (restart the game to get
   it back).
+- Tells you when your game folder has programs from an older version of the game, which can crash it, and how to let
+  Steam repair them.
 - Closes a frozen game after backing up your saves.
 - Sends crash reports and your bug reports to the developer, so problems get fixed (logs and system info; your
   Windows user name, PC name and Steam ID are removed). `AutoReports=0` in `KHHotfix.local.ini` stops the automatic ones.

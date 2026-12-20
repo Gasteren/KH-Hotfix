@@ -1,7 +1,8 @@
 // Test double for the KH executables, used by Run-Tests.ps1. Copied into a fake game folder as
 //   "KINGDOM HEARTS HD 1.5+2.5 ReMIX.exe" (bootstrapper), "KINGDOM HEARTS FINAL MIX.exe" (game) and
 //   "WaitTitleProject.exe" (the collection's loading screen: stays open until something closes it).
-// FAKEKH_MODE: normal | crash | hang | hungwindow | corruptsave | deletesave | idle (window stays open until killed) |
+// FAKEKH_MODE: normal (ends with Quit Game: exit code 0x100, like the real games) | crash | hang | hungwindow | corruptsave |
+//   deletesave | idle (window stays open until killed) |
 //   menustuck (goes back to its title screen: starts WaitTitleProject.exe and exits with 1, but nothing starts it again)
 // FakeKH.exe --fake-discord <dir>: a local stand-in for Discord's webhook API (see FakeDiscord below).
 using System;
@@ -68,7 +69,7 @@ static class FakeKH
 
         if (mode == "hang") Thread.Sleep(Timeout.Infinite);
         if (mode == "crash" || mode == "corruptsave") Environment.Exit(unchecked((int)0xC0000005));
-        return mode == "menustuck" ? 1 : 0;
+        return mode == "menustuck" ? 1 : 0x100;
     }
 
     static void WriteSave(string path, int version, int cutAt)

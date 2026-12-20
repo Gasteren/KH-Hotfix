@@ -322,7 +322,7 @@ namespace KHHotfix
                 string hex = "0x" + code.ToString("X8");
                 if (t.KilledByHotfix) Log.Info(t.Label + " was terminated by the hotfix (" + t.KillReason + ")");
                 else if (CrashCodes.IsCrash(code)) Log.Error(t.Label + " CRASHED, exit code " + hex + CrashCodes.Describe(code));
-                else Log.Info(t.Label + " exited, code " + hex + CrashCodes.Describe(code));
+                else Log.Info(t.Label + " exited, code " + hex + CrashCodes.DescribeExit(code, t.IsGame));
             }
         }
 
@@ -483,8 +483,7 @@ namespace KHHotfix
         string CollectReport()
         {
             List<TrackedProcess> procs = done.Concat(live.Values).OrderBy(p => p.FirstSeenUtc).ToList();
-            List<TrackedProcess> crashed = procs.Where(p => p.Exited && !p.KilledByHotfix && CrashCodes.IsCrash(p.ExitCode)).ToList();
-            List<TrackedProcess> killed = procs.Where(p => p.KilledByHotfix).ToList();
+            List<TrackedProcess> crashed = Crashed(procs);
             DateTime since = startLocal.AddSeconds(-10);
             if (crashed.Count > 0) Thread.Sleep(3000); // give Windows Error Reporting time to log the crash
 
@@ -494,41 +493,19 @@ namespace KHHotfix
             AddRecent(dumps, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CrashDumps"), "KINGDOM HEARTS*.dmp", since);
             AddRecent(dumps, Paths.CrashDumps, "*.dmp", since);
             List<string> wer = RecentWerReports(since);
-            string events = Events.Query("Application", new[] { 1000, 1001, 1002, 1026 }, since, new[] { "KINGDOM HEARTS", "WaitTitleProject" });
+            List<EventKind> werKinds = wer.Select(Events.WerReportKind).ToList();
+            List<WinEvent> events = Events.Read("Application", new[] { 1000, 1001, 1002, 1026 }, since, new[] { "KINGDOM HEARTS", "WaitTitleProject" });
+            foreach (WinEvent e in events.Where(x => x.Kind == EventKind.Note)) Log.Info("Windows logged a note, not a crash or hang: " + e.Describe());
+            for (int i = 0; i < wer.Count; i++)
+                if (werKinds[i] == EventKind.Note) Log.Info("Windows Error Reporting kept a report that is not about a crash or hang: " + Path.GetFileName(wer[i]));
             string cfa = Events.Query("Microsoft-Windows-Windows Defender/Operational", new[] { 1123, 1124 }, since, new[] { "KINGDOM HEARTS" });
             if (cfa.Length > 0)
                 postNotices.Add("Windows Controlled Folder Access BLOCKED the game from writing its saves during this session - that is why saving fails. "
                     + "Run Install.cmd again and answer Y when it offers to allow the game, or allow the KH executables in Windows Security > Ransomware protection.");
-            if (crashed.Count == 0 && killed.Count == 0 && dumps.Count == 0 && wer.Count == 0 && events.Length == 0 && cfa.Length == 0) return null;
-
-            // Headline and kind of the report for Discord.
-            if (crashed.Count > 0)
-            {
-                reportKind = "crash";
-                TrackedProcess c = crashed[0];
-                reportHeadline = c.Name + " crashed: 0x" + c.ExitCode.ToString("X8") + CrashCodes.Describe(c.ExitCode) + (crashed.Count > 1 ? " (and " + (crashed.Count - 1) + " more)" : "");
-            }
-            else if (killed.Count > 0)
-            {
-                reportKind = "freeze";
-                TrackedProcess k = killed.FirstOrDefault(x => x.IsGame) ?? killed[0];
-                reportHeadline = k.KillReason == "panic hotkey" ? k.Name + " was closed with the panic hotkey" : k.Name + " " + k.KillReason;
-            }
-            else if (dumps.Any(n => Path.GetFileName(n).IndexOf("loading screen stuck", StringComparison.OrdinalIgnoreCase) >= 0))
-            {
-                reportKind = "freeze";
-                reportHeadline = LoadingGuard.GameName + " stayed on a loading screen (snapshot taken)";
-            }
-            else if (dumps.Count > 0 || wer.Count > 0 || events.Length > 0)
-            {
-                reportKind = "crash";
-                reportHeadline = "Windows recorded a crash of KINGDOM HEARTS";
-            }
-            else
-            {
-                reportKind = "notes";
-                reportHeadline = "Saving was blocked by Windows Controlled Folder Access";
-            }
+            Reason why = ReportReason(procs, dumps, events.Select(e => e.Kind).Concat(werKinds).ToList(), cfa.Length > 0);
+            if (why == null) return null;
+            reportKind = why.Kind;
+            reportHeadline = why.Headline;
 
             string dir = Path.Combine(Paths.Reports, DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
             Directory.CreateDirectory(dir);
@@ -542,15 +519,16 @@ namespace KHHotfix
             sb.AppendLine("Processes:");
             foreach (TrackedProcess p in procs)
             {
-                string state = !p.Exited ? "still running" : "exit 0x" + p.ExitCode.ToString("X8") + CrashCodes.Describe(p.ExitCode);
+                string state = !p.Exited ? "still running" : "exit 0x" + p.ExitCode.ToString("X8") + CrashCodes.DescribeExit(p.ExitCode, p.IsGame);
                 if (p.KilledByHotfix) state += " [terminated by hotfix: " + p.KillReason + "]";
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "  {0,-45} pid {1,-6} seen {2:HH:mm:ss}  {3}", p.Name + ".exe", p.Pid, p.FirstSeenUtc.ToLocalTime(), state));
             }
             sb.AppendLine();
             sb.AppendLine("Dumps collected: " + (dumps.Count == 0 ? "none" : string.Join(", ", dumps.Select(Path.GetFileName))));
-            sb.AppendLine("WER reports    : " + (wer.Count == 0 ? "none" : string.Join(", ", wer.Select(Path.GetFileName))));
+            sb.AppendLine("WER reports    : " + (wer.Count == 0 ? "none" : string.Join(", ", wer.Select((w, i) => Path.GetFileName(w) + (werKinds[i] == EventKind.Note ? " (not a crash or hang)" : "")))));
             File.WriteAllText(Path.Combine(dir, "summary.txt"), sb.ToString());
-            if (events.Length > 0) File.WriteAllText(Path.Combine(dir, "events.txt"), events);
+            if (events.Count > 0)
+                File.WriteAllText(Path.Combine(dir, "events.txt"), string.Concat(events.Select(e => e.Format(e.Kind == EventKind.Note ? "a note, not a crash or hang" : null))));
             if (cfa.Length > 0) File.WriteAllText(Path.Combine(dir, "controlled-folder-access.txt"), cfa);
             foreach (string d in dumps)
             {
@@ -593,6 +571,41 @@ namespace KHHotfix
                     Notices.AutoReported);
             Log.Info("Crash/hang report written to " + dir);
             return dir;
+        }
+
+        internal sealed class Reason
+        {
+            public readonly string Kind, Headline;
+            public Reason(string kind, string headline) { Kind = kind; Headline = headline; }
+        }
+
+        // Kind and headline of the session's crash/hang report, or null when it needs none. `windows`: what Windows logged
+        // about the KH programs (events and report folders). Its notes never make a report on their own.
+        internal static Reason ReportReason(IList<TrackedProcess> procs, IList<string> dumps, ICollection<EventKind> windows, bool cfa)
+        {
+            List<TrackedProcess> crashed = Crashed(procs);
+            List<TrackedProcess> killed = procs.Where(p => p.KilledByHotfix).ToList();
+            if (crashed.Count > 0)
+            {
+                TrackedProcess c = crashed[0];
+                return new Reason("crash", c.Name + " crashed: 0x" + c.ExitCode.ToString("X8") + CrashCodes.Describe(c.ExitCode) + (crashed.Count > 1 ? " (and " + (crashed.Count - 1) + " more)" : ""));
+            }
+            if (killed.Count > 0)
+            {
+                TrackedProcess k = killed.FirstOrDefault(x => x.IsGame) ?? killed[0];
+                return new Reason("freeze", k.KillReason == "panic hotkey" ? k.Name + " was closed with the panic hotkey" : k.Name + " " + k.KillReason);
+            }
+            if (dumps.Any(n => Path.GetFileName(n).IndexOf("loading screen stuck", StringComparison.OrdinalIgnoreCase) >= 0))
+                return new Reason("freeze", LoadingGuard.GameName + " stayed on a loading screen (snapshot taken)");
+            if (dumps.Count > 0 || windows.Contains(EventKind.Crash)) return new Reason("crash", "Windows recorded a crash of KINGDOM HEARTS");
+            if (windows.Contains(EventKind.Hang)) return new Reason("freeze", "Windows recorded that KINGDOM HEARTS stopped responding");
+            if (cfa) return new Reason("notes", "Saving was blocked by Windows Controlled Folder Access");
+            return null;
+        }
+
+        static List<TrackedProcess> Crashed(IEnumerable<TrackedProcess> procs)
+        {
+            return procs.Where(p => p.Exited && !p.KilledByHotfix && CrashCodes.IsCrash(p.ExitCode)).ToList();
         }
 
         static void AddRecent(List<string> list, string dir, string pattern, DateTime since)

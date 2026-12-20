@@ -4,7 +4,6 @@ using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Windows.Forms;
 
 namespace KHHotfix
@@ -99,13 +98,60 @@ namespace KHHotfix
                 default: return "";
             }
         }
+
+        // The five games hand their exit code to the collection's bootstrapper, which acts on it (see GameFixes). The
+        // bootstrapper, the Launcher and WaitTitleProject.exe give these codes no known meaning.
+        public static string DescribeExit(uint c, bool game)
+        {
+            if (game && c == 0x100) return " (Quit Game)";
+            if (game && c == 1) return " (back to its title screen)";
+            if (game && c == 0) return " (back to the collection menu)";
+            return Describe(c);
+        }
+    }
+
+    // What an event of Windows (or a report folder of Windows Error Reporting) says about a KH program.
+    internal enum EventKind { Crash, Hang, Note }
+
+    internal sealed class WinEvent
+    {
+        public DateTime Time;
+        public string Provider = "", Text = "";
+        public int Id;
+        public string[] Data = new string[0];   // the event's values (EventData): unlike Text, never translated
+
+        bool IsWer { get { return Id == 1001 && Provider.Equals("Windows Error Reporting", StringComparison.OrdinalIgnoreCase); } }
+
+        // Windows Error Reporting (1001) keeps its event name (APPCRASH, AppHangB1, RADAR_PRE_LEAK_64, ...) in EventName and
+        // the program in P1; Application Error (1000) and Application Hang (1002) keep the program in AppName.
+        public string EventName { get { return IsWer ? Value(2) : ""; } }
+        public string App { get { return IsWer ? Value(5) : Id == 1000 || Id == 1002 ? Value(0) : ""; } }
+        public EventKind Kind { get { return Events.Classify(Provider, Id, Data); } }
+
+        string Value(int i) { return i < Data.Length && Data[i] != null ? Data[i].Trim() : ""; }
+
+        // "Windows Error Reporting RADAR_PRE_LEAK_64 for KINGDOM HEARTS Re_Chain of Memories.exe at 21:12:40"
+        public string Describe()
+        {
+            string name = EventName.Length > 0 ? " " + EventName : " event " + Id.ToString(CultureInfo.InvariantCulture);
+            return Provider + name + (App.Length > 0 ? " for " + App : "") + " at " + Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+        }
+
+        public string Format(string remark)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "[{0:yyyy-MM-dd HH:mm:ss}] {1} / event {2}{3}", Time, Provider, Id, remark == null ? "" : " (" + remark + ")")
+                + Environment.NewLine + Text.Trim() + Environment.NewLine + Environment.NewLine;
+        }
     }
 
     internal static class Events
     {
-        public static string Query(string log, int[] ids, DateTime sinceLocal, string[] needles)
+        static readonly HashSet<string> WerCrashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "APPCRASH", "BEX", "BEX64", "CLR20r3", "MoAppCrash", "MoBEX" };
+
+        // Events with one of `ids` logged since `sinceLocal` whose text names one of `needles`.
+        public static List<WinEvent> Read(string log, int[] ids, DateTime sinceLocal, string[] needles)
         {
-            var sb = new StringBuilder();
+            var list = new List<WinEvent>();
             try
             {
                 string ts = sinceLocal.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
@@ -117,20 +163,70 @@ namespace KHHotfix
                     {
                         using (r)
                         {
+                            string[] data;
+                            try { data = r.Properties.Select(p => Convert.ToString(p.Value, CultureInfo.InvariantCulture)).ToArray(); }
+                            catch { data = new string[0]; }
                             string msg = null;
                             try { msg = r.FormatDescription(); } catch { }
-                            if (string.IsNullOrEmpty(msg)) msg = string.Join(" | ", r.Properties.Select(p => Convert.ToString(p.Value, CultureInfo.InvariantCulture)));
+                            if (string.IsNullOrEmpty(msg)) msg = string.Join(" | ", data);
                             if (!needles.Any(n => msg.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0)) continue;
-                            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "[{0:yyyy-MM-dd HH:mm:ss}] {1} / event {2}", r.TimeCreated, r.ProviderName, r.Id));
-                            sb.AppendLine(msg.Trim());
-                            sb.AppendLine();
+                            list.Add(new WinEvent { Time = r.TimeCreated ?? DateTime.MinValue, Provider = r.ProviderName ?? "", Id = r.Id, Text = msg, Data = data });
                         }
                     }
                 }
             }
             catch (Exception ex) { Log.Info("Event log '" + log + "' not readable: " + ex.Message); }
-            return sb.ToString();
+            return list;
         }
+
+        public static string Query(string log, int[] ids, DateTime sinceLocal, string[] needles)
+        {
+            return string.Concat(Read(log, ids, sinceLocal, needles).Select(e => e.Format(null)));
+        }
+
+        // Crashes and hangs of a KH program. Everything else Windows logs about one is a note, e.g. its check for a possible
+        // memory leak (RADAR_PRE_LEAK_64) or a hang that ended by itself (AppHangTransient). Decided by the event's values:
+        // its text is in the language of Windows.
+        public static EventKind Classify(string provider, int id, IList<string> data)
+        {
+            if (id == 1000 && Is(provider, "Application Error") || id == 1026 && Is(provider, ".NET Runtime")) return EventKind.Crash;
+            if (id == 1002 && Is(provider, "Application Hang")) return EventKind.Hang;
+            if (id == 1001 && Is(provider, "Windows Error Reporting")) return WerKind(data != null && data.Count > 2 ? data[2] : null);
+            return EventKind.Note;
+        }
+
+        // A report of Windows Error Reporting by its event name (event 1001: EventName, Report.wer: EventType).
+        public static EventKind WerKind(string name)
+        {
+            name = (name ?? "").Trim();
+            if (WerCrashes.Contains(name)) return EventKind.Crash;
+            if ((name.StartsWith("AppHang", StringComparison.OrdinalIgnoreCase) || name.StartsWith("MoAppHang", StringComparison.OrdinalIgnoreCase))
+                && name.IndexOf("Transient", StringComparison.OrdinalIgnoreCase) < 0) return EventKind.Hang;
+            return EventKind.Note;
+        }
+
+        // A report folder of Windows Error Reporting by the event type in its Report.wer, or by the start of its name
+        // (AppCrash_..., AppHang_...) when that cannot be read.
+        public static EventKind WerReportKind(string dir)
+        {
+            string type = null;
+            try
+            {
+                string file = Path.Combine(dir, "Report.wer");
+                if (File.Exists(file))
+                    type = File.ReadAllLines(file).Where(l => l.StartsWith("EventType=", StringComparison.OrdinalIgnoreCase)).Select(l => l.Substring(10)).FirstOrDefault();
+            }
+            catch { }
+            if (type == null)
+            {
+                string name = Path.GetFileName(dir.TrimEnd('\\'));
+                int cut = name.IndexOf('_');
+                type = cut > 0 ? name.Substring(0, cut) : name;
+            }
+            return WerKind(type);
+        }
+
+        static bool Is(string a, string b) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
     }
 
     // Message-only window that receives the global hotkeys (panic Ctrl+Alt+K, bug report Ctrl+Alt+B).

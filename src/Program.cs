@@ -15,14 +15,14 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("KH 1.5+2.5 Hotfix")]
 [assembly: System.Reflection.AssemblyProduct("KHHotfix")]
-[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.3.0")]
 
 namespace KHHotfix
 {
     internal static class Program
     {
-        public const string Version = "1.5.2";
+        public const string Version = "1.5.3";
         public const string Title = "KH 1.5+2.5 Hotfix";
         public const string RestoreTool = "Start menu > KH Hotfix > Restore a KINGDOM HEARTS save";
         public const string ReportTool = "Start menu > KH Hotfix > Report a KINGDOM HEARTS bug";

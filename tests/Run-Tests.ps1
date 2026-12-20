@@ -100,10 +100,10 @@ try {
     $r = Invoke-Session 'normal'
     Expect ($r.Exit -eq 0 -and $r.NewLog) 'wrapper exits 0 and writes a session log'
     Expect ($r.Log -match 'Tracking KINGDOM HEARTS FINAL MIX\.exe' -and $r.Log -match 'opened its window') 'game process and window tracked'
-    Expect ($r.Log -match 'exited, code 0x00000000') 'clean exit recorded'
+    Expect ($r.Log -match 'KINGDOM HEARTS FINAL MIX\.exe \(pid \d+\) exited, code 0x00000100 \(Quit Game\)' -and $r.Log -match 'ReMIX\.exe \(pid \d+\) exited, code 0x00000000\r?\n') 'Quit Game exit recorded and named (game exit codes are only named for the games)'
     Expect ((Get-SaveBackups | Where-Object Name -match '_Ok\.gz$').Count -ge 1) 'save backed up with status Ok'
     Expect ((Get-Content -Raw (Join-Path $work 'fake-cmdlines.txt')) -match 'ReMIX\.exe" -testarg "two words"') 'Steam %command% arguments passed through unchanged'
-    Expect ((Get-Reports).Count -eq 0) 'no crash report for a clean session'
+    Expect ((Get-Reports).Count -eq 0) 'no crash report for a session that ends with Quit Game'
     Expect ($r.Log -match 'refresh switching disabled') 'display untouched when TargetRefreshHz=0'
     Expect ($r.Log -match 'Audio outputs enabled: \d+') 'audio outputs checked before launch'
     Expect ($r.Log -match 'Game files: Steam build 15194255, \d+ program\(s\) checked, none older than Steam''s' -and $r.Log -notmatch 'older version of the game') 'game programs compared with the Steam build: none older, no warning'
@@ -153,6 +153,8 @@ try {
     Expect ($r.Log -match 'NOTICE: KINGDOM HEARTS session summary: .*did not get back to its title screen or the collection menu') 'player told to start the game again from Steam'
     $post = Get-NewPost $posts
     Expect ($post -and $post.Hook -eq '1' -and $post.Json.thread_name -match '^\[KH1\] WaitTitleProject was left on screen') 'reported to the maintainer'
+    $rep = Get-Reports | Sort-Object Name | Select-Object -Last 1
+    Expect ($rep -and (Get-Content -Raw (Join-Path $rep.FullName 'summary.txt')) -match 'KINGDOM HEARTS FINAL MIX\.exe\s+pid \d+\s+seen [\d:]+\s+exit 0x00000001 \(back to its title screen\)') 'the report names the game''s exit code'
 
     Write-Host 'Scenario: crash while saving, then next launch'
     $null = Invoke-Session 'corruptsave'

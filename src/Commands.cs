@@ -948,6 +948,67 @@ namespace KHHotfix
             finally { try { Directory.Delete(tmp, true); } catch { } }
         }
 
+        // Windows Error Reporting event 1001 as the event log keeps it: Bucket, BucketType, EventName, Response, CabId, P1-P10, ...
+        static WinEvent WerEvent(string eventName, string response, string app, string text)
+        {
+            var data = new List<string> { "1234567890123456789", "5", eventName, response, "0", app, "1.0.0.1", "10.0.26100.1.0.0" };
+            while (data.Count < 23) data.Add("");
+            return new WinEvent { Time = new DateTime(2026, 1, 2, 20, 30, 15), Provider = "Windows Error Reporting", Id = 1001, Data = data.ToArray(), Text = text };
+        }
+
+        static TrackedProcess Ended(string exe, uint code)
+        {
+            return new TrackedProcess(4242, @"C:\Steam\steamapps\common\KINGDOM HEARTS -HD 1.5+2.5 ReMIX-\" + exe, IntPtr.Zero, false) { Exited = true, ExitCode = code };
+        }
+
+        static void CrashReportTests()
+        {
+            Console.WriteLine("Crash reports: only crashes and hangs make one");
+            const string com = "KINGDOM HEARTS Re_Chain of Memories.exe";
+            WinEvent leak = WerEvent("RADAR_PRE_LEAK_64", "Not available", com, "Fault bucket 1234567890123456789, type 5\r\nEvent Name: RADAR_PRE_LEAK_64\r\nResponse: Not available");
+            // From a Russian Windows: the labels and the response are translated, the event name is not.
+            WinEvent crash = WerEvent("APPCRASH", "\u041d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u043e", "KINGDOM HEARTS FINAL MIX.exe",
+                "\u0418\u043c\u044f \u0441\u043e\u0431\u044b\u0442\u0438\u044f: APPCRASH\r\n\u041e\u0442\u043a\u043b\u0438\u043a: \u041d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u043e");
+            Expect(leak.Kind == EventKind.Note && crash.Kind == EventKind.Crash, "Windows Error Reporting: APPCRASH (Russian Windows) is a crash, RADAR_PRE_LEAK_64 (possible memory leak) a note");
+            Expect(WerEvent("BEX64", "", com, "").Kind == EventKind.Crash && WerEvent("AppHangB1", "", com, "").Kind == EventKind.Hang
+                && WerEvent("AppHangTransient", "", com, "").Kind == EventKind.Note && WerEvent("RADAR_PRE_LEAK_WOW64", "", com, "").Kind == EventKind.Note,
+                "BEX64 is a crash and AppHangB1 a hang; a hang that ended by itself and the 32-bit leak check are notes");
+            Expect(Events.Classify("Application Error", 1000, new[] { com }) == EventKind.Crash && Events.Classify(".NET Runtime", 1026, new string[0]) == EventKind.Crash
+                && Events.Classify("Application Hang", 1002, new[] { com }) == EventKind.Hang && Events.Classify("Other Source", 1000, new[] { com }) == EventKind.Note,
+                "Application Error 1000 and .NET Runtime 1026 are crashes, Application Hang 1002 a hang, other sources notes");
+            Expect(leak.Describe() == "Windows Error Reporting RADAR_PRE_LEAK_64 for " + com + " at 20:30:15", "a note is logged with its event name and program");
+
+            // Re:CoM ended with Quit Game, and Windows had noted a possible memory leak while it ran.
+            var session = new List<TrackedProcess> { Ended("KINGDOM HEARTS HD 1.5+2.5 ReMIX.exe", 0), Ended("KINGDOM HEARTS HD 1.5+2.5 Launcher.exe", 2),
+                Ended("WaitTitleProject.exe", 0), Ended(com, 0x100) };
+            var noDumps = new List<string>();
+            Expect(Session.ReportReason(session, noDumps, new[] { leak.Kind }, false) == null, "a session that ends with Quit Game (0x100) and a memory-leak note makes no report");
+            Session.Reason r = Session.ReportReason(session, noDumps, new[] { leak.Kind, crash.Kind }, false);
+            Session.Reason h = Session.ReportReason(session, noDumps, new[] { EventKind.Note, EventKind.Hang }, false);
+            Expect(r != null && r.Kind == "crash" && h != null && h.Kind == "freeze" && h.Headline == "Windows recorded that KINGDOM HEARTS stopped responding",
+                "a crash event still makes a crash report, a hang event a freeze report");
+            session.Add(Ended("KINGDOM HEARTS FINAL MIX.exe", 0xC0000005));
+            r = Session.ReportReason(session, noDumps, new[] { leak.Kind }, false);
+            Expect(r != null && r.Kind == "crash" && r.Headline == "KINGDOM HEARTS FINAL MIX crashed: 0xC0000005 (access violation)", "a crash exit code makes a crash report, notes or not");
+
+            string tmp = Path.Combine(Path.GetTempPath(), "KHHotfix-wertest-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Func<string, string, EventKind> folder = delegate(string name, string eventType)
+                {
+                    string d = Path.Combine(tmp, name);
+                    Directory.CreateDirectory(d);
+                    if (eventType != null) File.WriteAllText(Path.Combine(d, "Report.wer"), "Version=1\r\nEventType=" + eventType + "\r\nConsent=1\r\n", Encoding.Unicode);
+                    return Events.WerReportKind(d);
+                };
+                Expect(folder("NonCritical_KINGDOM HEARTS R_1a2b_3c4d", "RADAR_PRE_LEAK_64") == EventKind.Note && folder("Critical_KINGDOM HEARTS F_5e6f_7a8b", "APPCRASH") == EventKind.Crash
+                    && folder("AppCrash_KINGDOM HEARTS F_9c0d_1e2f", null) == EventKind.Crash && folder("AppHang_KINGDOM HEARTS F_3a4b_5c6d", null) == EventKind.Hang
+                    && folder("NonCritical_KINGDOM HEARTS R_7e8f_9a0b", null) == EventKind.Note,
+                    "Windows Error Reporting folders: judged by the event type in Report.wer, else by the start of their name");
+            }
+            finally { try { Directory.Delete(tmp, true); } catch { } }
+        }
+
         public static int Run()
         {
             failures = 0;
@@ -973,7 +1034,12 @@ namespace KHHotfix
 
             Console.WriteLine("Crash code classification");
             Expect(CrashCodes.IsCrash(0xC0000005) && CrashCodes.IsCrash(0x887A0005) && CrashCodes.IsCrash(0xE0434352), "crash codes detected");
-            Expect(!CrashCodes.IsCrash(0) && !CrashCodes.IsCrash(1) && !CrashCodes.IsCrash(CrashCodes.KilledByHotfix), "normal exit codes ignored");
+            Expect(!CrashCodes.IsCrash(0) && !CrashCodes.IsCrash(1) && !CrashCodes.IsCrash(0x100) && !CrashCodes.IsCrash(CrashCodes.KilledByHotfix), "normal exit codes ignored");
+            Expect(CrashCodes.DescribeExit(0x100, true) == " (Quit Game)" && CrashCodes.DescribeExit(1, true) == " (back to its title screen)"
+                && CrashCodes.DescribeExit(0, true) == " (back to the collection menu)" && CrashCodes.DescribeExit(0xC0000005, true) == " (access violation)"
+                && CrashCodes.DescribeExit(0, false) == "" && CrashCodes.DescribeExit(1, false) == "" && CrashCodes.DescribeExit(0x100, false) == "",
+                "the games' own exit codes are named, but not for the bootstrapper, the Launcher or WaitTitleProject");
+            CrashReportTests();
 
             Console.WriteLine("In-memory code fixes");
             int off, len;
